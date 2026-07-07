@@ -321,6 +321,236 @@ class Qwen3OmniMoeProcessor(ProcessorMixin):
 
         return list(_iter())
 
+    def init_stream(self, *args, **kwargs):
+        """
+        Creates the buffering state of one time-chunked media stream (one media block).
+
+        Media fed to `process_stream_chunk` with this state is emitted as one block: `<vision_bos><audio_bos>` ...
+        `<audio_eos><vision_eos>` when `use_audio_in_video=True` (audio and video interleaved per time chunk), or a
+        single-modality `<audio_bos>`...`<audio_eos>` / `<vision_bos>`...`<vision_eos>` block otherwise. Open a new
+        stream for each media block.
+
+        Args:
+            use_audio_in_video (`bool`, *optional*, defaults to `True`):
+                Whether audio and video tokens are interleaved per time chunk in one block.
+            fps (`float`, *optional*, defaults to 2.0):
+                Frames per second of the fed video frames.
+            seconds_per_chunk (`float`, *optional*):
+                Duration of one time chunk. Defaults to the processor default (2 seconds).
+            position_id_per_seconds (`float`, *optional*):
+                Number of temporal position ids per second. Defaults to the processor default (25).
+            videos_kwargs:
+                Additional keyword arguments forwarded to the video processor for each chunk.
+        """
+        raise NotImplementedError(
+            "Time-chunked streaming is not supported for Qwen3-Omni-MoE: its offline layout interleaves audio and "
+            "video tokens one by one instead of per time chunk."
+        )
+
+    @staticmethod
+    def _audio_token_count(num_mel_frames: int) -> int:
+        """Number of audio placeholder tokens produced by the audio encoder for `num_mel_frames` mel frames."""
+        return (((num_mel_frames - 1) // 2 + 1) - 2) // 2 + 1
+
+    def _stream_mel(self, state, final: bool):
+        """
+        Log-mel spectrogram of the buffered waveform and the number of emittable frames.
+
+        Before `final`, a frame is emittable only once its full STFT window is covered by real samples, so its
+        value can no longer change when more audio arrives. At `final`, the frame count matches the offline
+        `feature_attention_mask` (one frame per started hop), with the tail computed over zero padding exactly
+        like the offline path.
+        """
+        n_fft, hop = self.feature_extractor.n_fft, self.feature_extractor.hop_length
+        num_samples = 0 if state.audio_buffer is None else len(state.audio_buffer)
+        if num_samples == 0:
+            return None, 0
+        if final:
+            num_frames = -(-num_samples // hop)
+            waveform = np.concatenate(
+                [state.audio_buffer, np.zeros(num_frames * hop + n_fft - num_samples, dtype=np.float32)]
+            )
+        else:
+            half_window = n_fft // 2
+            num_frames = (num_samples - half_window) // hop + 1 if num_samples >= half_window else 0
+            if num_frames <= state.mel_frames_emitted:
+                return None, num_frames
+            waveform = state.audio_buffer
+        mel = self.feature_extractor(
+            waveform,
+            sampling_rate=self.feature_extractor.sampling_rate,
+            padding="do_not_pad",
+            truncation=False,
+            return_attention_mask=False,
+            return_tensors="np",
+        )["input_features"][0]
+        return mel, num_frames
+
+    def _next_video_chunk_end(self, state) -> int:
+        """First grid index after the currently filling video chunk (mirrors the `get_chunked_index` crossings)."""
+        threshold = (state.video_chunk_index + 1) * state.tokens_per_chunk
+        grid = state.grids_emitted + 1
+        while grid * state.second_per_grid * state.position_id_per_seconds < threshold:
+            grid += 1
+        return grid
+
+    def _stream_emit(self, state, final: bool = False, max_windows: int | None = None):
+        """
+        Advances the stream state, emitting every currently complete time chunk (at most `max_windows` of them).
+
+        Returns `(parts, features)`: `parts` is a list of `(kind, text)` tuples with kind `"bos"`, `"window"` or
+        `"eos"` in emission order, and `features` holds the media tensors covering exactly the emitted placeholder
+        tokens.
+        """
+        temporal_patch_size = self.video_processor.temporal_patch_size
+        merge_size = self.video_processor.merge_size
+        # mel frames per audio token: conv stride 2 followed by the audio encoder's average pooling of 2
+        mel_per_audio_token = 4
+        mel_per_window = mel_per_audio_token * state.tokens_per_chunk
+
+        audio_fed = state.mel_frames_emitted > 0 or (state.audio_buffer is not None and len(state.audio_buffer) > 0)
+        video_fed = state.grids_emitted > 0 or len(state.frame_buffer) > 0
+        if not state.use_audio_in_video and audio_fed and video_fed:
+            raise ValueError(
+                "Feeding both audio and video with `use_audio_in_video=False` is not supported in streaming mode; "
+                "open one stream per modality instead."
+            )
+
+        mel, num_mel_frames = self._stream_mel(state, final=final)
+        if final:
+            grids_available = state.grids_emitted + -(-len(state.frame_buffer) // temporal_patch_size)
+        else:
+            grids_available = state.grids_emitted + len(state.frame_buffer) // temporal_patch_size
+
+        mel_start, grid_start = state.mel_frames_emitted, state.grids_emitted
+        windows = []  # (num_video_grids, num_audio_tokens) per emitted time chunk
+
+        def window_budget_left():
+            return max_windows is None or len(windows) < max_windows
+
+        if state.use_audio_in_video and (audio_fed or video_fed):
+            while window_budget_left():
+                end_grid = self._next_video_chunk_end(state)
+                video_ready = grids_available >= end_grid
+                audio_ready = num_mel_frames >= state.mel_frames_emitted + mel_per_window
+                if video_ready and audio_ready:
+                    windows.append((end_grid - state.grids_emitted, state.tokens_per_chunk))
+                    state.grids_emitted = end_grid
+                    state.video_chunk_index += 1
+                    state.mel_frames_emitted += mel_per_window
+                    state.audio_tokens_emitted += state.tokens_per_chunk
+                    state.windows_emitted += 1
+                    continue
+                if not final:
+                    break
+                # flush the remaining media as trailing chunks, paired ordinally like the offline layout
+                total_audio_tokens = self._audio_token_count(num_mel_frames) if num_mel_frames > 0 else 0
+                video_left = state.grids_emitted < grids_available
+                audio_left = state.audio_tokens_emitted < total_audio_tokens
+                if not video_left and not audio_left:
+                    break
+                num_grids = 0
+                if video_left:
+                    end_grid = min(self._next_video_chunk_end(state), grids_available)
+                    num_grids = end_grid - state.grids_emitted
+                    state.grids_emitted = end_grid
+                    state.video_chunk_index += 1
+                num_audio_tokens = 0
+                if audio_left:
+                    num_audio_tokens = min(state.tokens_per_chunk, total_audio_tokens - state.audio_tokens_emitted)
+                    state.audio_tokens_emitted += num_audio_tokens
+                    if state.audio_tokens_emitted == total_audio_tokens:
+                        state.mel_frames_emitted = num_mel_frames
+                    else:
+                        state.mel_frames_emitted += mel_per_window
+                windows.append((num_grids, num_audio_tokens))
+                state.windows_emitted += 1
+        elif audio_fed:
+            while window_budget_left() and num_mel_frames >= state.mel_frames_emitted + mel_per_window:
+                windows.append((0, state.tokens_per_chunk))
+                state.mel_frames_emitted += mel_per_window
+                state.audio_tokens_emitted += state.tokens_per_chunk
+                state.windows_emitted += 1
+            if final and window_budget_left():
+                total_audio_tokens = self._audio_token_count(num_mel_frames) if num_mel_frames > 0 else 0
+                if total_audio_tokens > state.audio_tokens_emitted:
+                    windows.append((0, total_audio_tokens - state.audio_tokens_emitted))
+                    state.audio_tokens_emitted = total_audio_tokens
+                    state.mel_frames_emitted = num_mel_frames
+                    state.windows_emitted += 1
+        elif video_fed:
+            if window_budget_left() and grids_available > state.grids_emitted:
+                windows.append((grids_available - state.grids_emitted, 0))
+                state.grids_emitted = grids_available
+                state.windows_emitted += 1
+
+        # media features covering the emitted placeholder tokens
+        features = {}
+        num_new_grids = state.grids_emitted - grid_start
+        video_tokens_per_grid = 0
+        if num_new_grids > 0:
+            num_frames_needed = num_new_grids * temporal_patch_size
+            frames = state.frame_buffer[:num_frames_needed]
+            del state.frame_buffer[: len(frames)]
+            video_inputs = self.video_processor(videos=[np.stack(frames)], **state.videos_kwargs)
+            grid = video_inputs["video_grid_thw"][0]
+            if int(grid[0]) != num_new_grids:
+                raise ValueError(
+                    f"The video processor produced {int(grid[0])} temporal grids for {len(frames)} frames, "
+                    f"expected {num_new_grids}."
+                )
+            if state.video_hw is None:
+                state.video_hw = (int(grid[1]), int(grid[2]))
+            elif state.video_hw != (int(grid[1]), int(grid[2])):
+                raise ValueError(
+                    f"Video frame grid changed from {state.video_hw} to {(int(grid[1]), int(grid[2]))} mid-stream; "
+                    "all frames of one stream must share the same size."
+                )
+            features["pixel_values_videos"] = video_inputs["pixel_values_videos"]
+            features["video_grid_thw"] = video_inputs["video_grid_thw"]
+            features["video_second_per_grid"] = [state.second_per_grid]
+        if state.video_hw is not None:
+            video_tokens_per_grid = state.video_hw[0] * state.video_hw[1] // merge_size**2
+        num_new_mel = state.mel_frames_emitted - mel_start
+        if num_new_mel > 0:
+            features["input_features"] = np.asarray([mel[:, mel_start : state.mel_frames_emitted]], dtype=np.float32)
+            features["feature_attention_mask"] = np.ones((1, num_new_mel), dtype=np.int64)
+
+        # placeholder token layout of the emitted chunks
+        parts = []
+        if windows and not state.bos_emitted:
+            if state.use_audio_in_video:
+                state.block_kind = "av"
+                parts.append(("bos", self.vision_bos_token + self.audio_bos_token))
+            elif audio_fed:
+                state.block_kind = "audio"
+                parts.append(("bos", self.audio_bos_token))
+            else:
+                state.block_kind = "video"
+                parts.append(("bos", self.vision_bos_token))
+            state.bos_emitted = True
+        for num_grids, num_audio_tokens in windows:
+            if num_grids > 0 and video_tokens_per_grid == 0:
+                raise ValueError("Video grid size is unknown; the video processor returned no grid for this chunk.")
+            parts.append(
+                (
+                    "window",
+                    self.video_token * (num_grids * video_tokens_per_grid) + self.audio_token * num_audio_tokens,
+                )
+            )
+        return parts, features
+
+    def _close_part(self, state):
+        """Marks the stream closed and returns its eos part (`None` when no block was ever opened)."""
+        state.eos_emitted = True
+        if not state.bos_emitted:
+            return None
+        if state.block_kind == "av":
+            return ("eos", self.audio_eos_token + self.vision_eos_token)
+        if state.block_kind == "audio":
+            return ("eos", self.audio_eos_token)
+        return ("eos", self.vision_eos_token)
+
     def post_process_image_text_to_text(self, generated_outputs, skip_special_tokens=True, **kwargs):
         """
         Post-process the output of a vlm to decode the text.

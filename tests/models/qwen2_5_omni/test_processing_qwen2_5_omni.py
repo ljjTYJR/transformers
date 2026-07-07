@@ -357,3 +357,177 @@ class Qwen2_5OmniProcessorTest(ProcessorTesterMixin, unittest.TestCase):
         # Qwen pixel values are flattened, verify length matches video_grid_thw
         expected_video_tokens = sum(thw[0] * thw[1] * thw[2] for thw in out_dict["video_grid_thw"])
         self.assertEqual(len(out_dict[self.videos_input_name]), expected_video_tokens)  # 1 video in the conversation
+
+
+@require_torch
+@require_torchvision
+class Qwen2_5OmniProcessorStreamingTest(unittest.TestCase):
+    """Streaming (time-chunked) processing must reproduce the offline `__call__` outputs token by token.
+
+    Components are built locally (tiny byte-level tokenizer), so these tests run without hub access.
+    """
+
+    specials = {
+        "audio_token": "<|AUDIO|>",
+        "image_token": "<|IMAGE|>",
+        "video_token": "<|VIDEO|>",
+        "vision_bos_token": "<|vision_bos|>",
+        "vision_eos_token": "<|vision_eos|>",
+        "audio_bos_token": "<|audio_bos|>",
+        "audio_eos_token": "<|audio_eos|>",
+    }
+    size = {"shortest_edge": 28 * 28, "longest_edge": 56 * 56}
+
+    @classmethod
+    def setUpClass(cls):
+        from tokenizers import Tokenizer, models, pre_tokenizers
+
+        from transformers import Qwen2TokenizerFast, WhisperFeatureExtractor
+        from transformers.models.qwen2_vl.image_processing_qwen2_vl import Qwen2VLImageProcessor
+        from transformers.models.qwen2_vl.video_processing_qwen2_vl import Qwen2VLVideoProcessor
+
+        alphabet = sorted(pre_tokenizers.ByteLevel.alphabet())
+        tiny_bpe = Tokenizer(models.BPE(vocab={char: i for i, char in enumerate(alphabet)}, merges=[]))
+        tiny_bpe.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+        tokenizer = Qwen2TokenizerFast(tokenizer_object=tiny_bpe, extra_special_tokens=dict(cls.specials))
+        tokenizer.add_special_tokens({"additional_special_tokens": list(cls.specials.values()) + ["<|fim_pad|>"]})
+        cls.processor = Qwen2_5OmniProcessor(
+            Qwen2VLImageProcessor(), Qwen2VLVideoProcessor(), WhisperFeatureExtractor(feature_size=128), tokenizer
+        )
+
+    def _make_audio(self, seconds, rng):
+        audio = (rng.standard_normal(int(seconds * 16000)) * 0.1).astype(np.float32)
+        # loudest sample first so the streaming (running) log-mel clamp equals the offline global clamp
+        audio[0] = 1.0
+        return audio
+
+    def _make_frames(self, seconds, rng, fps=2.0):
+        return rng.integers(0, 255, (int(seconds * fps), 64, 48, 3), dtype=np.uint8)
+
+    def _offline(self, audio=None, videos=None, use_audio_in_video=False):
+        if videos is not None:
+            text = self.specials["vision_bos_token"] + self.specials["video_token"] + self.specials["vision_eos_token"]
+        else:
+            text = self.specials["audio_bos_token"] + self.specials["audio_token"] + self.specials["audio_eos_token"]
+        return self.processor(
+            text=text,
+            audio=[audio] if audio is not None else None,
+            videos=[videos] if videos is not None else None,
+            use_audio_in_video=use_audio_in_video,
+            size=self.size,
+            do_sample_frames=False,
+        )
+
+    @staticmethod
+    def _cat(chunks, key, axis):
+        arrays = [np.asarray(chunk[key]) for chunk in chunks if key in chunk]
+        return np.concatenate(arrays, axis=axis) if arrays else None
+
+    def _real_mel(self, offline):
+        num_real = int(np.asarray(offline["feature_attention_mask"]).sum())
+        return np.asarray(offline["input_features"])[:, :, :num_real]
+
+    def test_stream_av_matches_offline(self):
+        rng = np.random.default_rng(0)
+        audio = self._make_audio(4.4, rng)  # trailing partial chunk
+        frames = self._make_frames(4.0, rng)  # video shorter than audio
+        offline = self._offline(audio=audio, videos=frames, use_audio_in_video=True)
+
+        state = self.processor.init_stream(use_audio_in_video=True, fps=2.0, size=self.size)
+        chunks, frames_list, audio_pos, frame_pos, step = [], list(frames), 0, 0, 8000
+        while audio_pos < len(audio) or frame_pos < len(frames_list):
+            piece_audio = audio[audio_pos : audio_pos + step] if audio_pos < len(audio) else None
+            piece_frames = frames_list[frame_pos : frame_pos + 1] if frame_pos < len(frames_list) else None
+            audio_pos, frame_pos = audio_pos + step, frame_pos + 1
+            final = audio_pos >= len(audio) and frame_pos >= len(frames_list)
+            chunks.append(
+                self.processor.process_stream_chunk(state, audio=piece_audio, videos=piece_frames, final=final)
+            )
+        chunks.append(self.processor.close_stream(state))
+
+        stream_ids = [token for chunk in chunks for token in chunk["input_ids"][0]]
+        self.assertEqual(stream_ids, list(offline["input_ids"][0]))
+        self.assertTrue(np.array_equal(self._cat(chunks, "input_features", -1), self._real_mel(offline)))
+        self.assertTrue(
+            np.array_equal(self._cat(chunks, "pixel_values_videos", 0), np.asarray(offline["pixel_values_videos"]))
+        )
+        stream_grids = self._cat(chunks, "video_grid_thw", 0)
+        offline_grid = np.asarray(offline["video_grid_thw"])
+        self.assertEqual(int(stream_grids[:, 0].sum()), int(offline_grid[0, 0]))
+        self.assertTrue((stream_grids[:, 1:] == offline_grid[0, 1:]).all())
+
+    def test_stream_audio_only_matches_offline(self):
+        rng = np.random.default_rng(1)
+        audio = self._make_audio(5.3, rng)
+        offline = self._offline(audio=audio)
+
+        state = self.processor.init_stream(use_audio_in_video=False)
+        chunks = []
+        for start in range(0, len(audio), 8000):
+            final = start + 8000 >= len(audio)
+            chunks.append(self.processor.process_stream_chunk(state, audio=audio[start : start + 8000], final=final))
+        chunks.append(self.processor.close_stream(state))
+
+        stream_ids = [token for chunk in chunks for token in chunk["input_ids"][0]]
+        self.assertEqual(stream_ids, list(offline["input_ids"][0]))
+        self.assertTrue(np.array_equal(self._cat(chunks, "input_features", -1), self._real_mel(offline)))
+
+    def test_stream_video_only_matches_offline(self):
+        rng = np.random.default_rng(2)
+        frames = self._make_frames(3.5, rng)  # 7 frames: odd, the final flush repeats the last frame
+        offline = self._offline(videos=frames)
+
+        state = self.processor.init_stream(use_audio_in_video=False, fps=2.0, size=self.size)
+        chunks, frames_list = [], list(frames)
+        for start in range(0, len(frames_list), 3):
+            final = start + 3 >= len(frames_list)
+            chunks.append(
+                self.processor.process_stream_chunk(state, videos=frames_list[start : start + 3], final=final)
+            )
+        chunks.append(self.processor.close_stream(state))
+
+        stream_ids = [token for chunk in chunks for token in chunk["input_ids"][0]]
+        self.assertEqual(stream_ids, list(offline["input_ids"][0]))
+        self.assertTrue(
+            np.array_equal(self._cat(chunks, "pixel_values_videos", 0), np.asarray(offline["pixel_values_videos"]))
+        )
+
+    def test_build_duplex_sequence(self):
+        rng = np.random.default_rng(3)
+        audio = self._make_audio(4.0, rng)
+        frames = self._make_frames(4.0, rng)
+        tokenizer = self.processor.tokenizer
+
+        duplex = self.processor.build_duplex_sequence(
+            audio=audio,
+            videos=frames,
+            text_segments={0: "hi", 1: "ok"},
+            prefix_text="sys",
+            suffix_text="end",
+            size=self.size,
+        )
+        input_ids, labels = list(duplex["input_ids"][0]), list(duplex["labels"][0])
+        eow_id = tokenizer.convert_tokens_to_ids("<|fim_pad|>")
+
+        # only the per-chunk assistant text and its closing token are supervised
+        supervised = [token for token, label in zip(input_ids, labels) if label != -100]
+        hi_ids = tokenizer("hi", add_special_tokens=False)["input_ids"]
+        ok_ids = tokenizer("ok", add_special_tokens=False)["input_ids"]
+        self.assertEqual(supervised, hi_ids + [eow_id] + ok_ids + [eow_id])
+
+        # stripping the assistant slots yields exactly the offline media layout
+        offline = self._offline(audio=audio, videos=frames, use_audio_in_video=True)
+        prefix_len = len(tokenizer("sys", add_special_tokens=False)["input_ids"])
+        suffix_len = len(tokenizer("end", add_special_tokens=False)["input_ids"])
+        media_ids = [token for token, label in zip(input_ids, labels) if label == -100][prefix_len:-suffix_len]
+        self.assertEqual(media_ids, list(offline["input_ids"][0]))
+
+        # a single final call sees the complete audio, so the features are bit-identical to offline
+        self.assertTrue(np.array_equal(np.asarray(duplex["input_features"]), self._real_mel(offline)))
+        self.assertTrue(
+            np.array_equal(np.asarray(duplex["pixel_values_videos"]), np.asarray(offline["pixel_values_videos"]))
+        )
+
+        # unknown chunk indices are rejected
+        with self.assertRaises(ValueError):
+            self.processor.build_duplex_sequence(audio=audio, videos=frames, text_segments={9: "late"}, size=self.size)

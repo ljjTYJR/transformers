@@ -157,6 +157,50 @@ class Qwen2_5OmniPreTrainedModel(PreTrainedModel):
             init.copy_(module.inv_freq, inv_freq)
 
 
+@dataclass
+class Qwen2_5OmniRopeStreamState:
+    """
+    Running state of incremental TMRoPE computation for time-chunked (streaming) prefill.
+
+    Carries the position frontier and the sub-state of the currently open media block across successive calls to
+    `get_rope_index_streaming`, so that positions computed chunk-by-chunk concatenate to exactly what
+    `get_rope_index` returns for the full sequence. Batch size 1 only.
+
+    Attributes:
+            next_st_idx (`int`, *optional*, defaults to 0): Start position for the next segment (last emitted segment's max position + 1).
+            global_max (`int`, *optional*, defaults to -1): Maximum position emitted so far, used to derive the rope delta.
+            total_tokens (`int`, *optional*, defaults to 0): Number of tokens processed so far, used to derive the rope delta.
+            block_kind (`str` or `None`, *optional*): Kind of the currently open media block: `"av"` (video with audio), `"audio"`,
+                `"video"`, or `None` when no block is open.
+            block_base (`int`, *optional*, defaults to 0): Position that media positions of the open block are anchored to.
+            video_grid_cursor (`int`, *optional*, defaults to 0): Number of temporal grids of the open block's video emitted so far.
+            audio_pos_cursor (`int`, *optional*, defaults to 0): Number of audio positions of the open block emitted so far.
+            block_grid_h (`int` or `None`, *optional*): Height of the open block's video grid (in patches).
+            block_grid_w (`int` or `None`, *optional*): Width of the open block's video grid (in patches).
+            block_second_per_grid (`float`, *optional*, defaults to 1.0): Seconds per temporal grid of the open block's video.
+            videos_consumed (`int`, *optional*, defaults to 0): Number of `video_grid_thw` rows consumed so far.
+            images_consumed (`int`, *optional*, defaults to 0): Number of `image_grid_thw` rows consumed so far.
+    """
+
+    next_st_idx: int = 0
+    global_max: int = -1
+    total_tokens: int = 0
+    block_kind: str | None = None
+    block_base: int = 0
+    video_grid_cursor: int = 0
+    audio_pos_cursor: int = 0
+    block_grid_h: int | None = None
+    block_grid_w: int | None = None
+    block_second_per_grid: float = 1.0
+    videos_consumed: int = 0
+    images_consumed: int = 0
+
+    @property
+    def rope_delta(self) -> int:
+        """Difference to add to `total_tokens` to obtain the next (text) position, see `mrope_position_deltas`."""
+        return self.global_max + 1 - self.total_tokens
+
+
 class Qwen2_5OmniPreTrainedModelForConditionalGeneration(Qwen2_5OmniPreTrainedModel):
     input_modalities = ("image", "video", "audio", "text")
 
@@ -309,6 +353,26 @@ class Qwen2_5OmniPreTrainedModelForConditionalGeneration(Qwen2_5OmniPreTrainedMo
             for i, input_ids in enumerate(total_input_ids):
                 if attention_mask is not None:
                     input_ids = input_ids[attention_mask[i]]
+                # Time-chunked duplex layouts (text interleaved inside a media block) are handled by the
+                # streaming rope parser; pure media blocks keep the original path below.
+                if self._rope_index_needs_streaming(input_ids.tolist()):
+                    llm_positions, row_state = self.get_rope_index_streaming(
+                        input_ids,
+                        None,
+                        image_grid_thw[image_idx:] if image_grid_thw is not None else None,
+                        video_grid_thw[video_idx:] if video_grid_thw is not None else None,
+                        second_per_grids[video_idx:] if second_per_grids is not None else None,
+                    )
+                    llm_positions = llm_positions[:, 0]
+                    image_idx += row_state.images_consumed
+                    video_idx += row_state.videos_consumed
+                    audio_idx += int(torch.sum(input_ids == audio_start_token_id))
+                    if attention_mask is not None:
+                        position_ids[..., i, attention_mask[i]] = llm_positions.to(position_ids.device)
+                    else:
+                        position_ids[..., i, :] = llm_positions.to(position_ids.device)
+                    mrope_position_deltas.append(row_state.rope_delta)
+                    continue
                 image_nums, video_nums, audio_nums = 0, 0, 0
                 vision_start_indices = torch.argwhere(input_ids == vision_start_token_id).squeeze(1)
                 vision_tokens = input_ids[vision_start_indices + 1]
@@ -505,6 +569,245 @@ class Qwen2_5OmniPreTrainedModelForConditionalGeneration(Qwen2_5OmniPreTrainedMo
             mrope_position_deltas = max_position_ids + 1 - torch.sum(attention_mask, dim=-1, keepdim=True)
 
             return position_ids, mrope_position_deltas
+
+    def _rope_index_needs_streaming(self, input_tokens: list[int]) -> bool:
+        """
+        Returns `True` when a media block interleaves non-media tokens (time-chunked duplex layouts, where
+        assistant text is emitted inside an open audio/video block). Such layouts are routed to
+        `get_rope_index_streaming`; pure media blocks keep the original `get_rope_index` path.
+        """
+        image_token_id = self.config.image_token_id
+        video_token_id = self.config.video_token_id
+        audio_token_id = self.config.audio_token_id
+        vision_start_token_id = getattr(self.config, "vision_start_token_id", None)
+        vision_end_token_id = getattr(self.config, "vision_end_token_id", None)
+        audio_start_token_id = self.config.audio_start_token_id
+        audio_end_token_id = self.config.audio_end_token_id
+        if vision_start_token_id is None or vision_end_token_id is None:
+            return False
+
+        i, length = 0, len(input_tokens)
+        while i < length:
+            token = input_tokens[i]
+            next_token = input_tokens[i + 1] if i + 1 < length else None
+            if token == vision_start_token_id and next_token == audio_start_token_id:
+                allowed, end_token, i = {video_token_id, audio_token_id}, audio_end_token_id, i + 2
+            elif token == vision_start_token_id and next_token in (image_token_id, video_token_id):
+                allowed, end_token, i = {next_token}, vision_end_token_id, i + 2
+            elif token == audio_start_token_id:
+                allowed, end_token, i = {audio_token_id}, audio_end_token_id, i + 1
+            else:
+                i += 1
+                continue
+            has_inner_text = False
+            while i < length and input_tokens[i] != end_token:
+                if input_tokens[i] not in allowed:
+                    has_inner_text = True
+                i += 1
+            # only a properly closed block with non-media tokens inside is a duplex layout; unterminated
+            # blocks (e.g. corrupted test inputs) keep the original path, which does not rely on end tokens
+            if i < length and has_inner_text:
+                return True
+            i += 1
+        return False
+
+    def get_rope_index_streaming(
+        self,
+        input_ids: torch.LongTensor,
+        stream_state: Qwen2_5OmniRopeStreamState | None = None,
+        image_grid_thw: torch.LongTensor | None = None,
+        video_grid_thw: torch.LongTensor | None = None,
+        second_per_grids: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, Qwen2_5OmniRopeStreamState]:
+        """
+        Incremental (time-chunked) variant of `get_rope_index`, for batch size 1.
+
+        Computes the 3D rope index of one increment of a sequence, carrying the position frontier and the open media
+        block sub-state in `stream_state` so that positions computed chunk-by-chunk concatenate to exactly what
+        `get_rope_index` returns for the full sequence. Media segments are measured directly from the placeholder
+        runs in `input_ids`, so an increment may contain any prefix of a media block: text, a
+        `<vision_bos><audio_bos>` pair, per-chunk video/audio placeholder runs (optionally with interleaved text for
+        duplex layouts), and the closing `<audio_eos><vision_eos>` pair may all arrive in separate calls.
+
+        Args:
+            input_ids (`torch.LongTensor` of shape `(sequence_length,)` or `(1, sequence_length)`):
+                Token ids of this increment.
+            stream_state (`Qwen2_5OmniRopeStreamState`, *optional*):
+                State returned by the previous call. A fresh state is created when not passed.
+            image_grid_thw (`torch.LongTensor` of shape `(num_new_images, 3)`, *optional*):
+                Grid of each image whose placeholder run starts in this increment, in order of appearance.
+            video_grid_thw (`torch.LongTensor` of shape `(num_new_videos, 3)`, *optional*):
+                Grid of each video whose first placeholder run starts in this increment, in order of appearance.
+                Only the height and width are read; the number of temporal grids is measured from the runs.
+            second_per_grids (`torch.Tensor` of shape `(num_new_videos,)`, *optional*):
+                Seconds per temporal grid of each video whose first placeholder run starts in this increment.
+
+        Returns:
+            position_ids (`torch.LongTensor` of shape `(3, 1, sequence_length)`)
+            stream_state (`Qwen2_5OmniRopeStreamState`): Updated state. `stream_state.rope_delta` is the
+                `mrope_position_deltas` value of the sequence processed so far.
+        """
+        spatial_merge_size = self.spatial_merge_size
+        image_token_id = self.config.image_token_id
+        video_token_id = self.config.video_token_id
+        audio_token_id = self.config.audio_token_id
+        vision_start_token_id = self.config.vision_start_token_id
+        vision_end_token_id = self.config.vision_end_token_id
+        audio_start_token_id = self.config.audio_start_token_id
+        audio_end_token_id = self.config.audio_end_token_id
+        position_id_per_seconds = self.config.position_id_per_seconds
+
+        if input_ids.dim() == 2:
+            if input_ids.shape[0] != 1:
+                raise ValueError("`get_rope_index_streaming` only supports batch size 1.")
+            input_ids = input_ids[0]
+        state = stream_state if stream_state is not None else Qwen2_5OmniRopeStreamState()
+        device = input_ids.device
+        input_tokens = input_ids.tolist()
+        length = len(input_tokens)
+        media_token_ids = {
+            audio_token_id,
+            image_token_id,
+            video_token_id,
+            vision_start_token_id,
+            audio_start_token_id,
+            audio_end_token_id,
+            vision_end_token_id,
+        }
+
+        segments = []
+        videos_seen, images_seen = 0, 0
+
+        def append(segment):
+            segments.append(segment)
+            segment_max = int(segment.max())
+            state.next_st_idx = segment_max + 1
+            state.global_max = max(state.global_max, segment_max)
+
+        def append_flat(num_tokens):
+            append(torch.arange(num_tokens).view(1, -1).expand(3, -1) + state.next_st_idx)
+
+        def run_length_of(token_id, start):
+            end = start
+            while end < length and input_tokens[end] == token_id:
+                end += 1
+            return end - start
+
+        i = 0
+        while i < length:
+            token = input_tokens[i]
+            next_token = input_tokens[i + 1] if i + 1 < length else None
+            if token == vision_start_token_id and next_token is None:
+                raise ValueError("An increment must not end between `<vision_bos>` and the following token.")
+            elif token == vision_start_token_id and next_token == audio_start_token_id:
+                # Open a video-with-audio block: both bos tokens share one position, media anchor right after
+                append(torch.full((3, 2), state.next_st_idx, dtype=torch.long))
+                state.block_kind = "av"
+                state.block_base = state.next_st_idx
+                state.video_grid_cursor, state.audio_pos_cursor = 0, 0
+                state.block_grid_h, state.block_grid_w = None, None
+                i += 2
+            elif token == vision_start_token_id and next_token == video_token_id:
+                # Open a video-only block; the bos itself positions like a text token
+                append_flat(1)
+                state.block_kind = "video"
+                state.block_base = state.next_st_idx
+                state.video_grid_cursor = 0
+                state.block_grid_h, state.block_grid_w = None, None
+                i += 1
+            elif token == audio_start_token_id:
+                # Open an audio-only block
+                append_flat(1)
+                state.block_kind = "audio"
+                state.block_base = state.next_st_idx
+                state.audio_pos_cursor = 0
+                i += 1
+            elif token == audio_end_token_id and state.block_kind == "av":
+                if next_token != vision_end_token_id:
+                    raise ValueError("`<audio_eos>` of a video-with-audio block must be followed by `<vision_eos>`.")
+                append(torch.full((3, 2), state.next_st_idx, dtype=torch.long))
+                state.block_kind = None
+                i += 2
+            elif token == audio_end_token_id and state.block_kind == "audio":
+                append_flat(1)
+                state.block_kind = None
+                i += 1
+            elif token == vision_end_token_id and state.block_kind == "video":
+                append_flat(1)
+                state.block_kind = None
+                i += 1
+            elif token == audio_token_id:
+                if state.block_kind not in ("av", "audio"):
+                    raise ValueError("Audio placeholder tokens found outside an open audio block.")
+                run_length = run_length_of(audio_token_id, i)
+                positions = torch.arange(state.audio_pos_cursor, state.audio_pos_cursor + run_length)
+                append((positions + state.block_base).view(1, -1).expand(3, -1))
+                state.audio_pos_cursor += run_length
+                i += run_length
+            elif token == video_token_id:
+                if state.block_kind not in ("av", "video"):
+                    raise ValueError("Video placeholder tokens found outside an open video block.")
+                if state.block_grid_h is None:
+                    if video_grid_thw is None or videos_seen >= len(video_grid_thw):
+                        raise ValueError(
+                            "`video_grid_thw` must provide a row for each video started in this increment."
+                        )
+                    state.block_grid_h = int(video_grid_thw[videos_seen][1])
+                    state.block_grid_w = int(video_grid_thw[videos_seen][2])
+                    state.block_second_per_grid = (
+                        float(second_per_grids[videos_seen]) if second_per_grids is not None else 1.0
+                    )
+                    videos_seen += 1
+                    state.videos_consumed += 1
+                run_length = run_length_of(video_token_id, i)
+                tokens_per_grid = (state.block_grid_h // spatial_merge_size) * (
+                    state.block_grid_w // spatial_merge_size
+                )
+                if run_length % tokens_per_grid:
+                    raise ValueError("Video placeholder runs must contain whole temporal grids.")
+                num_grids = run_length // tokens_per_grid
+                t_index = (
+                    torch.arange(state.video_grid_cursor, state.video_grid_cursor + num_grids)
+                    * state.block_second_per_grid
+                    * position_id_per_seconds
+                ).long()
+                append(
+                    self.get_llm_pos_ids_for_vision(
+                        state.block_base, 0, spatial_merge_size, t_index, [state.block_grid_h], [state.block_grid_w]
+                    )
+                )
+                state.video_grid_cursor += num_grids
+                i += run_length
+            elif token == image_token_id:
+                if image_grid_thw is None or images_seen >= len(image_grid_thw):
+                    raise ValueError("`image_grid_thw` must provide a row for each image in this increment.")
+                grid_t, grid_h, grid_w = (int(size) for size in image_grid_thw[images_seen])
+                images_seen += 1
+                state.images_consumed += 1
+                run_length = run_length_of(image_token_id, i)
+                if run_length != grid_t * grid_h * grid_w // (spatial_merge_size**2):
+                    raise ValueError("Image placeholder runs must be complete within one increment.")
+                t_index = (torch.arange(grid_t) * 1 * position_id_per_seconds).long()
+                append(
+                    self.get_llm_pos_ids_for_vision(
+                        state.next_st_idx, 0, spatial_merge_size, t_index, [grid_h], [grid_w]
+                    )
+                )
+                i += run_length
+            else:
+                # Text run; stray bos/eos tokens position like text, matching `get_rope_index`
+                run_length = 1
+                while i + run_length < length and input_tokens[i + run_length] not in media_token_ids:
+                    run_length += 1
+                append_flat(run_length)
+                i += run_length
+
+        state.total_tokens += length
+        if segments:
+            positions = torch.cat(segments, dim=1)
+        else:
+            positions = torch.zeros(3, 0, dtype=torch.long)
+        return positions.view(3, 1, -1).to(device), state
 
 
 ############################
@@ -2078,6 +2381,220 @@ class Qwen2_5OmniThinkerForConditionalGeneration(Qwen2_5OmniPreTrainedModelForCo
             model_inputs["input_features"] = None
 
         return model_inputs
+
+
+class Qwen2_5OmniStreamingSession:
+    """
+    Time-chunked (duplex) inference session for the Qwen2.5-Omni thinker, batch size 1.
+
+    Media arrives in time chunks and is incrementally prefilled into one growing KV cache, with TMRoPE positions
+    carried across increments by `get_rope_index_streaming`. Text can be generated at any point and is absorbed
+    back into the same cache, so listening and speaking interleave on a single sequence. In the duplex protocol,
+    `step_window` feeds one time window of media and generates the assistant text of that window, closed by
+    `chunk_end_token` (a bare `chunk_end_token` means the assistant stays silent for the window).
+
+    Example:
+
+    ```python
+    session = Qwen2_5OmniStreamingSession(model.thinker, processor)
+    session.feed_text(prompt_prefix)
+    for audio_chunk, frame_chunk in media_stream:
+        reply = session.step_window(audio=audio_chunk, video_frames=frame_chunk)
+        if reply:
+            print(reply)
+    session.step_window(final=True)
+    ```
+    """
+
+    def __init__(
+        self,
+        thinker,
+        processor,
+        use_audio_in_video: bool = True,
+        fps: float = 2.0,
+        chunk_end_token: str = "<|fim_pad|>",
+        **stream_kwargs,
+    ):
+        self.thinker = thinker
+        self.processor = processor
+        self.use_audio_in_video = use_audio_in_video
+        self.past_key_values = DynamicCache(config=thinker.config.get_text_config())
+        self.rope_state = Qwen2_5OmniRopeStreamState()
+        self.stream_state = processor.init_stream(use_audio_in_video=use_audio_in_video, fps=fps, **stream_kwargs)
+        self.chunk_end_token_id = processor.tokenizer.convert_tokens_to_ids(chunk_end_token)
+        if self.chunk_end_token_id is None:
+            raise ValueError(f"`chunk_end_token` {chunk_end_token!r} is not in the tokenizer vocabulary.")
+        self.input_ids: list[int] = []
+        self._last_logits = None
+
+    @property
+    def device(self):
+        return self.thinker.device
+
+    @property
+    def rope_delta(self) -> int:
+        """`rope_deltas` value of the sequence processed so far (see `get_rope_index`)."""
+        return self.rope_state.rope_delta
+
+    @torch.no_grad()
+    def _prefill(self, token_ids, media_kwargs=None, second_per_grids=None):
+        if not token_ids:
+            return
+        media_kwargs = media_kwargs or {}
+        input_ids = torch.tensor([token_ids], dtype=torch.long, device=self.device)
+        position_ids, self.rope_state = self.thinker.get_rope_index_streaming(
+            input_ids,
+            self.rope_state,
+            image_grid_thw=media_kwargs.get("image_grid_thw"),
+            video_grid_thw=media_kwargs.get("video_grid_thw"),
+            second_per_grids=second_per_grids,
+        )
+        self.input_ids.extend(token_ids)
+        attention_mask = torch.ones((1, len(self.input_ids)), dtype=torch.long, device=self.device)
+        outputs = self.thinker(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            past_key_values=self.past_key_values,
+            use_cache=True,
+            **media_kwargs,
+        )
+        self._last_logits = outputs.logits[:, -1, :]
+
+    def feed_text(self, text: str) -> int:
+        """Tokenizes and prefills `text` (e.g. an applied chat-template prefix) into the cache."""
+        token_ids = self.processor.tokenizer(text, add_special_tokens=False)["input_ids"]
+        self._prefill(token_ids)
+        return len(token_ids)
+
+    def _prefill_chunk(self, chunk) -> int:
+        """Prefills the token ids and media features of one `process_stream_chunk` output. Returns the token count."""
+        token_ids = chunk["input_ids"][0].tolist() if len(chunk["input_ids"][0]) else []
+        media_kwargs = {}
+        second_per_grids = None
+        if "input_features" in chunk:
+            media_kwargs["input_features"] = chunk["input_features"].to(self.device, self.thinker.dtype)
+            media_kwargs["feature_attention_mask"] = chunk["feature_attention_mask"].to(self.device)
+        if "pixel_values_videos" in chunk:
+            media_kwargs["pixel_values_videos"] = chunk["pixel_values_videos"].to(self.device, self.thinker.dtype)
+            media_kwargs["video_grid_thw"] = chunk["video_grid_thw"].to(self.device)
+            second_per_grids = torch.as_tensor(chunk["video_second_per_grid"], dtype=torch.float)
+        self._prefill(token_ids, media_kwargs, second_per_grids=second_per_grids)
+        return len(token_ids)
+
+    def feed_media(self, audio=None, video_frames=None, final=False) -> int:
+        """
+        Feeds one increment of media and prefills every completed time chunk into the cache.
+
+        Note that this low-level method emits all completed chunks back to back, without per-chunk text slots;
+        `step_window` maintains the duplex one-slot-per-chunk layout. Returns the number of new tokens added to the
+        sequence; 0 while the processor is buffering.
+        """
+        chunk = self.processor.process_stream_chunk(
+            self.stream_state, audio=audio, videos=video_frames, final=final, return_tensors="pt"
+        )
+        return self._prefill_chunk(chunk)
+
+    @torch.no_grad()
+    def generate(
+        self,
+        max_new_tokens: int = 128,
+        stop_token_ids=None,
+        suppress_token_ids=None,
+        do_sample: bool = False,
+        temperature: float = 1.0,
+        top_k: int | None = None,
+        top_p: float | None = None,
+    ) -> list[int]:
+        """
+        Generates text from the current stream position.
+
+        Every generated token (including the stop token) is absorbed into the cache and position state, so the
+        stream can continue with more media afterwards. `suppress_token_ids` defaults to the media placeholder and
+        block boundary tokens, which would corrupt the stream layout if generated. Returns the generated token ids.
+        """
+        if self._last_logits is None:
+            raise ValueError("Nothing has been prefilled yet; feed text or media before generating.")
+        if stop_token_ids is None:
+            stop_token_ids = {self.chunk_end_token_id}
+        if suppress_token_ids is None:
+            config = self.thinker.config
+            suppress_token_ids = [
+                config.audio_token_id,
+                config.image_token_id,
+                config.video_token_id,
+                config.audio_start_token_id,
+                config.audio_end_token_id,
+                config.vision_start_token_id,
+                config.vision_end_token_id,
+            ]
+        suppress_token_ids = [token_id for token_id in suppress_token_ids if token_id is not None]
+        generated = []
+        for _ in range(max_new_tokens):
+            logits = self._last_logits.clone()
+            if suppress_token_ids:
+                logits[:, suppress_token_ids] = -float("inf")
+            next_token = self._sample_next_token(logits, do_sample, temperature, top_k, top_p)
+            generated.append(next_token)
+            self._prefill([next_token])
+            if next_token in stop_token_ids:
+                break
+        return generated
+
+    def step_window(self, audio=None, video_frames=None, final=False, max_new_tokens: int = 64, **generate_kwargs):
+        """
+        One duplex step: feeds this time window's media and generates the assistant text of the window.
+
+        When more than one time chunk is ready (the media backlog built up while the previous window's text was
+        being generated), every backlogged chunk except the newest is closed with a bare chunk-end token (forced
+        silence), keeping the one-text-slot-per-chunk layout of the training format; text is generated only for
+        the newest chunk. `max_new_tokens` bounds the window's speaking time (tokens are the time budget); when
+        the budget is exhausted before the chunk-end token, the window is force-closed with it. With `final=True`,
+        the remaining buffered media is flushed, the last chunk's assistant text is generated, and the media block
+        is closed with its eos token(s). Returns the decoded assistant text (empty string when the assistant stays
+        silent), or `None` while the processor is still buffering and no chunk was emitted.
+        """
+        chunks = []
+        chunk = self.processor.process_stream_chunk(
+            self.stream_state, audio=audio, videos=video_frames, final=final, max_windows=1, return_tensors="pt"
+        )
+        while len(chunk["input_ids"][0]):
+            chunks.append(chunk)
+            chunk = self.processor.process_stream_chunk(
+                self.stream_state, final=final, max_windows=1, return_tensors="pt"
+            )
+
+        text = None
+        if chunks:
+            for backlogged in chunks[:-1]:
+                self._prefill_chunk(backlogged)
+                self._prefill([self.chunk_end_token_id])
+            self._prefill_chunk(chunks[-1])
+            generated = self.generate(max_new_tokens=max_new_tokens, **generate_kwargs)
+            if generated[-1] != self.chunk_end_token_id:
+                self._prefill([self.chunk_end_token_id])
+            text_ids = [token for token in generated if token != self.chunk_end_token_id]
+            text = self.processor.tokenizer.decode(text_ids)
+        if final:
+            closing = self.processor.close_stream(self.stream_state)
+            self._prefill(list(closing["input_ids"][0]))
+        return text
+
+    @staticmethod
+    def _sample_next_token(logits, do_sample, temperature, top_k, top_p):
+        if not do_sample:
+            return int(logits.argmax(dim=-1))
+        logits = logits / temperature
+        if top_k is not None:
+            kth_best = torch.topk(logits, top_k)[0][..., -1, None]
+            logits = logits.masked_fill(logits < kth_best, -float("inf"))
+        if top_p is not None:
+            sorted_logits, sorted_indices = torch.sort(logits, descending=True)
+            probs = torch.softmax(sorted_logits, dim=-1)
+            remove = probs.cumsum(dim=-1) - probs > top_p
+            sorted_logits = sorted_logits.masked_fill(remove, -float("inf"))
+            logits = torch.full_like(logits, -float("inf")).scatter(1, sorted_indices, sorted_logits)
+        return int(torch.multinomial(torch.softmax(logits, dim=-1), num_samples=1))
 
 
 ############################
@@ -4031,6 +4548,8 @@ class Qwen2_5OmniForConditionalGeneration(Qwen2_5OmniPreTrainedModel, Generation
 
 __all__ = [
     "Qwen2_5OmniForConditionalGeneration",
+    "Qwen2_5OmniRopeStreamState",
+    "Qwen2_5OmniStreamingSession",
     "Qwen2_5OmniThinkerTextModel",
     "Qwen2_5OmniThinkerForConditionalGeneration",
     "Qwen2_5OmniTalkerModel",

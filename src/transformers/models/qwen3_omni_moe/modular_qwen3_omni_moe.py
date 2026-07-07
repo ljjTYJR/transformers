@@ -2563,6 +2563,30 @@ class Qwen3OmniMoeProcessorKwargs(Qwen2_5OmniProcessorKwargs):
 
 
 class Qwen3OmniMoeProcessor(Qwen2_5OmniProcessor, ProcessorMixin):
+    def init_stream(self, *args, **kwargs):
+        raise NotImplementedError(
+            "Time-chunked streaming is not supported for Qwen3-Omni-MoE: its offline layout interleaves audio and "
+            "video tokens one by one instead of per time chunk."
+        )
+
+    def process_stream_chunk(self, *args, **kwargs):
+        raise NotImplementedError(
+            "Time-chunked streaming is not supported for Qwen3-Omni-MoE: its offline layout interleaves audio and "
+            "video tokens one by one instead of per time chunk."
+        )
+
+    def close_stream(self, *args, **kwargs):
+        raise NotImplementedError(
+            "Time-chunked streaming is not supported for Qwen3-Omni-MoE: its offline layout interleaves audio and "
+            "video tokens one by one instead of per time chunk."
+        )
+
+    def build_duplex_sequence(self, *args, **kwargs):
+        raise NotImplementedError(
+            "Time-chunked streaming is not supported for Qwen3-Omni-MoE: its offline layout interleaves audio and "
+            "video tokens one by one instead of per time chunk."
+        )
+
     def replace_multimodal_special_tokens(
         self,
         text,

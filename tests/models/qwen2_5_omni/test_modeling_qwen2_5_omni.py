@@ -20,6 +20,7 @@ from io import BytesIO
 from urllib.request import urlopen
 
 import librosa
+import numpy as np
 import pytest
 import requests
 
@@ -592,6 +593,185 @@ class Qwen2_5OmniThinkerForConditionalGenerationModelTest(
 
             self.assertTrue(torch.equal(position_ids, expected_position_ids))
 
+    def _replay_rope_streaming(
+        self, model, increments, video_grid_thw=None, second_per_grids=None, image_grid_thw=None
+    ):
+        """Replays token increments through `get_rope_index_streaming`, consuming grid rows as media blocks start."""
+        from transformers import Qwen2_5OmniRopeStreamState
+
+        state = Qwen2_5OmniRopeStreamState()
+        positions, videos_used, images_used = [], 0, 0
+        for increment in increments:
+            videos_before, images_before = state.videos_consumed, state.images_consumed
+            increment_positions, state = model.get_rope_index_streaming(
+                torch.tensor(increment, dtype=torch.long),
+                state,
+                image_grid_thw=image_grid_thw[images_used:] if image_grid_thw is not None else None,
+                video_grid_thw=video_grid_thw[videos_used:] if video_grid_thw is not None else None,
+                second_per_grids=second_per_grids[videos_used:] if second_per_grids is not None else None,
+            )
+            videos_used += state.videos_consumed - videos_before
+            images_used += state.images_consumed - images_before
+            positions.append(increment_positions)
+        return torch.cat(positions, dim=-1), state
+
+    def test_get_rope_index_streaming_matches_offline(self):
+        """Increment-by-increment `get_rope_index_streaming` concatenates to exactly the offline `get_rope_index`."""
+        config = self.model_tester.get_config()
+        model = Qwen2_5OmniThinkerForConditionalGeneration(config)
+        audio, image, video = config.audio_token_id, config.image_token_id, config.video_token_id
+        audio_bos, audio_eos = config.audio_start_token_id, config.audio_end_token_id
+        vision_bos, vision_eos = config.vision_start_token_id, config.vision_end_token_id
+        no_images = torch.empty((0, 3), dtype=torch.long)
+
+        layouts = {
+            # the pinned layout of test_get_rope_index_video_with_audio, replayed in 8 increments
+            "av_block": {
+                "increments": [
+                    [100, 101],
+                    [vision_bos, audio_bos],
+                    [video] * 8,
+                    [audio] * 50,
+                    [video] * 4,
+                    [audio] * 25,
+                    [audio_eos, vision_eos],
+                    [102, 103],
+                ],
+                "video_grid_thw": torch.tensor([[3, 2, 2]], dtype=torch.long),
+                "second_per_grids": torch.tensor([1.0]),
+                "audio_seqlens": torch.tensor([300], dtype=torch.long),
+                "use_audio_in_video": True,
+            },
+            "standalone_audio": {
+                "increments": [[100], [audio_bos], [audio] * 7, [audio_eos], [101, 102]],
+                "audio_seqlens": torch.tensor([27], dtype=torch.long),
+            },
+            "image_block": {
+                "increments": [[100], [vision_bos] + [image] * 4 + [vision_eos], [101]],
+                "image_grid_thw": torch.tensor([[1, 2, 2]], dtype=torch.long),
+            },
+            "video_split_grids": {
+                "increments": [[100], [vision_bos] + [video] * 4, [video] * 8, [vision_eos], [101]],
+                "video_grid_thw": torch.tensor([[3, 2, 2]], dtype=torch.long),
+                "second_per_grids": torch.tensor([2.0]),
+            },
+            "multi_turn_av": {
+                "increments": [
+                    [100, 101],
+                    [vision_bos, audio_bos],
+                    [video] * 8 + [audio] * 50,
+                    [video] * 4 + [audio] * 25,
+                    [audio_eos, vision_eos],
+                    [102, 103, 104],
+                    [vision_bos, audio_bos],
+                    [video] * 4 + [audio] * 30,
+                    [audio_eos, vision_eos],
+                    [105],
+                ],
+                "video_grid_thw": torch.tensor([[3, 2, 2], [1, 2, 2]], dtype=torch.long),
+                "second_per_grids": torch.tensor([1.0, 1.0]),
+                "audio_seqlens": torch.tensor([300, 119], dtype=torch.long),
+                "use_audio_in_video": True,
+            },
+        }
+
+        for name, layout in layouts.items():
+            full_ids = [token for increment in layout["increments"] for token in increment]
+            offline_positions, offline_deltas = model.get_rope_index(
+                input_ids=torch.tensor([full_ids], dtype=torch.long),
+                image_grid_thw=layout.get("image_grid_thw", no_images),
+                video_grid_thw=layout.get("video_grid_thw"),
+                attention_mask=None,
+                use_audio_in_video=layout.get("use_audio_in_video", False),
+                audio_seqlens=layout.get("audio_seqlens"),
+                second_per_grids=layout.get("second_per_grids"),
+            )
+            streamed_positions, state = self._replay_rope_streaming(
+                model,
+                layout["increments"],
+                video_grid_thw=layout.get("video_grid_thw"),
+                second_per_grids=layout.get("second_per_grids"),
+                image_grid_thw=layout.get("image_grid_thw"),
+            )
+            self.assertTrue(torch.equal(offline_positions, streamed_positions), f"positions mismatch for {name}")
+            self.assertEqual(int(offline_deltas[0, 0]), state.rope_delta, f"delta mismatch for {name}")
+
+    def test_get_rope_index_duplex_text_in_block(self):
+        """Text interleaved inside an open av block (duplex layout): offline dispatch equals streaming replay."""
+        config = self.model_tester.get_config()
+        model = Qwen2_5OmniThinkerForConditionalGeneration(config)
+        audio, video = config.audio_token_id, config.video_token_id
+        audio_bos, audio_eos = config.audio_start_token_id, config.audio_end_token_id
+        vision_bos, vision_eos = config.vision_start_token_id, config.vision_end_token_id
+
+        increments = [
+            [100, 101],
+            [vision_bos, audio_bos],
+            [video] * 8,
+            [audio] * 50,
+            [30, 31, 32],  # assistant text of window 0
+            [video] * 4,
+            [audio] * 25,
+            [40],  # assistant text of window 1
+            [audio_eos, vision_eos],
+            [102, 103],
+        ]
+        full_ids = [token for increment in increments for token in increment]
+        video_grid_thw = torch.tensor([[3, 2, 2]], dtype=torch.long)
+        second_per_grids = torch.tensor([1.0])
+
+        offline_positions, offline_deltas = model.get_rope_index(
+            input_ids=torch.tensor([full_ids], dtype=torch.long),
+            image_grid_thw=torch.empty((0, 3), dtype=torch.long),
+            video_grid_thw=video_grid_thw,
+            attention_mask=None,
+            use_audio_in_video=True,
+            audio_seqlens=torch.tensor([300], dtype=torch.long),
+            second_per_grids=second_per_grids,
+        )
+        streamed_positions, state = self._replay_rope_streaming(
+            model, increments, video_grid_thw=video_grid_thw, second_per_grids=second_per_grids
+        )
+        self.assertTrue(torch.equal(offline_positions, streamed_positions))
+        self.assertEqual(int(offline_deltas[0, 0]), state.rope_delta)
+
+        # In-block text continues from the frontier while later media stays anchored to the block base:
+        # audio chunk of window 0 ends at position 52, so its text reads 53..55, and the video chunk of
+        # window 1 keeps its time-anchored position 3 + 50.
+        temporal = offline_positions[0, 0].tolist()
+        text0_start = 2 + 2 + 8 + 50
+        self.assertEqual(temporal[text0_start : text0_start + 3], [53, 54, 55])
+        self.assertEqual(temporal[text0_start + 3 : text0_start + 7], [53, 53, 53, 53])
+
+        # A duplex row and a legacy (left-padded) row dispatch independently inside one batch
+        legacy_ids = [
+            token for increment in increments if increment not in ([30, 31, 32], [40]) for token in increment
+        ]
+        padding = len(full_ids) - len(legacy_ids)
+        batch_ids = torch.tensor([full_ids, [0] * padding + legacy_ids], dtype=torch.long)
+        attention_mask = torch.ones_like(batch_ids)
+        attention_mask[1, :padding] = 0
+        batch_positions, batch_deltas = model.get_rope_index(
+            input_ids=batch_ids,
+            image_grid_thw=torch.empty((0, 3), dtype=torch.long),
+            video_grid_thw=torch.tensor([[3, 2, 2], [3, 2, 2]], dtype=torch.long),
+            attention_mask=attention_mask,
+            use_audio_in_video=True,
+            audio_seqlens=torch.tensor([300, 300], dtype=torch.long),
+            second_per_grids=torch.tensor([1.0, 1.0]),
+        )
+        legacy_positions, _ = model.get_rope_index(
+            input_ids=torch.tensor([legacy_ids], dtype=torch.long),
+            image_grid_thw=torch.empty((0, 3), dtype=torch.long),
+            video_grid_thw=video_grid_thw,
+            attention_mask=None,
+            use_audio_in_video=True,
+            audio_seqlens=torch.tensor([300], dtype=torch.long),
+            second_per_grids=second_per_grids,
+        )
+        self.assertTrue(torch.equal(batch_positions[:, 0], offline_positions[:, 0]))
+        self.assertTrue(torch.equal(batch_positions[:, 1, padding:], legacy_positions[:, 0]))
+
 
 @require_torch
 class Qwen2_5OmniModelIntegrationTest(unittest.TestCase):
@@ -956,3 +1136,210 @@ class Qwen2_5OmniToken2WavMaxPositionEmbeddingsTest(unittest.TestCase):
         self.assertEqual(output.shape[0], batch_size)
         self.assertEqual(output.shape[1], self.config.mel_dim)
         self.assertEqual(output.shape[2], 100)  # 50 tokens * 2 repeats
+
+
+@require_torch
+class Qwen2_5OmniStreamingSessionTest(unittest.TestCase):
+    """Streamed (time-chunked) prefill must reproduce the one-shot duplex forward exactly.
+
+    Components are built locally (tiny byte-level tokenizer, tiny thinker), so these tests run without hub access.
+    """
+
+    specials = {
+        "audio_token": "<|AUDIO|>",
+        "image_token": "<|IMAGE|>",
+        "video_token": "<|VIDEO|>",
+        "vision_bos_token": "<|vision_bos|>",
+        "vision_eos_token": "<|vision_eos|>",
+        "audio_bos_token": "<|audio_bos|>",
+        "audio_eos_token": "<|audio_eos|>",
+    }
+    size = {"shortest_edge": 28 * 28, "longest_edge": 56 * 56}
+
+    @classmethod
+    def setUpClass(cls):
+        from tokenizers import Tokenizer, models, pre_tokenizers
+
+        from transformers import Qwen2TokenizerFast, WhisperFeatureExtractor
+        from transformers.models.qwen2_5_omni.processing_qwen2_5_omni import Qwen2_5OmniProcessor
+        from transformers.models.qwen2_vl.image_processing_qwen2_vl import Qwen2VLImageProcessor
+        from transformers.models.qwen2_vl.video_processing_qwen2_vl import Qwen2VLVideoProcessor
+
+        alphabet = sorted(pre_tokenizers.ByteLevel.alphabet())
+        tiny_bpe = Tokenizer(models.BPE(vocab={char: i for i, char in enumerate(alphabet)}, merges=[]))
+        tiny_bpe.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+        tokenizer = Qwen2TokenizerFast(tokenizer_object=tiny_bpe, extra_special_tokens=dict(cls.specials))
+        tokenizer.add_special_tokens({"additional_special_tokens": list(cls.specials.values()) + ["<|fim_pad|>"]})
+        cls.processor = Qwen2_5OmniProcessor(
+            Qwen2VLImageProcessor(),
+            Qwen2VLVideoProcessor(patch_size=14, temporal_patch_size=2, merge_size=1),
+            WhisperFeatureExtractor(feature_size=20),
+            tokenizer,
+        )
+
+        token_id = tokenizer.convert_tokens_to_ids
+        torch.manual_seed(0)
+        config = Qwen2_5OmniThinkerConfig(
+            audio_config={
+                "d_model": 32,
+                "encoder_attention_heads": 4,
+                "encoder_ffn_dim": 32,
+                "encoder_layers": 2,
+                "num_mel_bins": 20,
+                "max_source_positions": 1500,
+                "initializer_range": 0.02,
+                "n_window": 100,
+                "output_dim": 32,
+            },
+            vision_config={
+                "depth": 2,
+                "embed_dim": 32,
+                "hidden_act": "quick_gelu",
+                "hidden_size": 32,
+                "out_hidden_size": 32,
+                "intermediate_size": 24,
+                "mlp_ratio": 4,
+                "num_heads": 4,
+                "patch_size": 14,
+                "spatial_merge_size": 1,
+                "temporal_patch_size": 2,
+                "fullatt_block_indexes": [0],
+                "initializer_range": 0.02,
+            },
+            text_config={
+                "rope_parameters": {"mrope_section": [1, 1, 2], "rope_type": "default", "type": "default"},
+                "vocab_size": 300,
+                "hidden_size": 32,
+                "intermediate_size": 37,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "hidden_act": "silu",
+                "max_position_embeddings": 4096,
+                "rms_norm_eps": 1e-06,
+                "use_cache": True,
+                "tie_word_embeddings": False,
+                "rope_theta": 1000000.0,
+                "use_sliding_window": False,
+                "sliding_window": 50,
+                "max_window_layers": 3,
+                "attention_dropout": 0.0,
+                "pad_token_id": 0,
+                "initializer_range": 0.02,
+            },
+            audio_token_index=token_id("<|AUDIO|>"),
+            image_token_index=token_id("<|IMAGE|>"),
+            video_token_index=token_id("<|VIDEO|>"),
+            audio_start_token_id=token_id("<|audio_bos|>"),
+            audio_end_token_id=token_id("<|audio_eos|>"),
+            vision_start_token_id=token_id("<|vision_bos|>"),
+            vision_end_token_id=token_id("<|vision_eos|>"),
+            position_id_per_seconds=25,
+            seconds_per_chunk=2,
+            user_token_id=6,
+            initializer_range=0.02,
+        )
+        cls.thinker = Qwen2_5OmniThinkerForConditionalGeneration(config).eval()
+
+        rng = np.random.default_rng(0)
+        cls.audio = (rng.standard_normal(4 * 16000) * 0.1).astype(np.float32)
+        cls.audio[0] = 1.0  # loudest sample first: the streaming log-mel clamp equals the offline global clamp
+        cls.frames = rng.integers(0, 255, (8, 64, 48, 3), dtype=np.uint8)
+
+    def test_streamed_prefill_matches_one_shot_forward(self):
+        from transformers import Qwen2_5OmniStreamingSession
+
+        tokenizer = self.processor.tokenizer
+        eow_id = tokenizer.convert_tokens_to_ids("<|fim_pad|>")
+
+        duplex = self.processor.build_duplex_sequence(
+            audio=self.audio,
+            videos=self.frames,
+            text_segments={0: "hi", 1: "ok"},
+            prefix_text="sys",
+            size=self.size,
+            return_tensors="pt",
+        )
+        with torch.no_grad():
+            reference = self.thinker(
+                input_ids=duplex["input_ids"],
+                attention_mask=duplex["attention_mask"],
+                input_features=duplex["input_features"].to(self.thinker.dtype),
+                feature_attention_mask=duplex["feature_attention_mask"],
+                pixel_values_videos=duplex["pixel_values_videos"].to(self.thinker.dtype),
+                video_grid_thw=duplex["video_grid_thw"],
+                video_second_per_grid=torch.as_tensor(duplex["video_second_per_grid"], dtype=torch.float),
+                use_audio_in_video=True,
+            )
+
+        session = Qwen2_5OmniStreamingSession(
+            self.thinker, self.processor, use_audio_in_video=True, fps=2.0, size=self.size
+        )
+        session.feed_text("sys")
+        self.assertEqual(session.feed_media(audio=self.audio[:32000], video_frames=list(self.frames[:4])), 0)
+        self.assertGreater(session.feed_media(audio=self.audio[32000:], video_frames=list(self.frames[4:])), 0)
+        session._prefill(tokenizer("hi", add_special_tokens=False)["input_ids"] + [eow_id])
+        self.assertGreater(session.feed_media(final=True), 0)
+        session._prefill(tokenizer("ok", add_special_tokens=False)["input_ids"] + [eow_id])
+        closing = self.processor.close_stream(session.stream_state)
+        session._prefill(list(closing["input_ids"][0]))
+
+        self.assertEqual(session.input_ids, duplex["input_ids"][0].tolist())
+        torch.testing.assert_close(session._last_logits, reference.logits[:, -1, :], atol=1e-4, rtol=1e-4)
+        self.assertEqual(session.rope_delta, int(reference.rope_deltas[0, 0]))
+        self.assertEqual(session.past_key_values.get_seq_length(), len(session.input_ids))
+        self.assertEqual(session.rope_state.total_tokens, len(session.input_ids))
+
+    def test_step_window_loop(self):
+        from transformers import Qwen2_5OmniStreamingSession
+
+        session = Qwen2_5OmniStreamingSession(
+            self.thinker, self.processor, use_audio_in_video=True, fps=2.0, size=self.size
+        )
+        session.feed_text("sys")
+        first = session.step_window(audio=self.audio[:32000], video_frames=list(self.frames[:4]), max_new_tokens=3)
+        second = session.step_window(audio=self.audio[32000:], video_frames=list(self.frames[4:]), max_new_tokens=3)
+        last = session.step_window(final=True, max_new_tokens=3)
+
+        self.assertIsNone(first)  # still buffering: 2 s of audio covers only 199 stable mel frames
+        self.assertIsInstance(second, str)
+        self.assertIsInstance(last, str)
+        self.assertTrue(session.stream_state.eos_emitted)
+        self.assertEqual(session.past_key_values.get_seq_length(), len(session.input_ids))
+        self.assertEqual(session.rope_state.total_tokens, len(session.input_ids))
+        # generated tokens never include media placeholder or block boundary tokens
+        media_ids = {
+            self.thinker.config.audio_token_id,
+            self.thinker.config.video_token_id,
+            self.thinker.config.image_token_id,
+        }
+        generated_positions = session.input_ids[-6:]
+        self.assertTrue(media_ids.isdisjoint(generated_positions[-3:]))
+
+    def test_step_window_backlog_forces_silence(self):
+        """A media backlog spanning several chunks closes every stale chunk with a bare chunk-end token."""
+        from transformers import Qwen2_5OmniStreamingSession
+
+        session = Qwen2_5OmniStreamingSession(
+            self.thinker, self.processor, use_audio_in_video=True, fps=2.0, size=self.size
+        )
+        session.feed_text("sys")
+        # 4 s of media arrive at once (as if the previous window's generation overran): 2 complete chunks
+        reply = session.step_window(audio=self.audio, video_frames=list(self.frames), final=True, max_new_tokens=3)
+
+        self.assertIsInstance(reply, str)
+        eow_id = self.processor.tokenizer.convert_tokens_to_ids("<|fim_pad|>")
+        audio_id = self.thinker.config.audio_token_id
+        video_id = self.thinker.config.video_token_id
+        # the stale chunk 0 is silenced: its text slot is a bare chunk-end token between the two media chunks
+        first_eow = session.input_ids.index(eow_id)
+        self.assertEqual(session.input_ids[first_eow - 1], audio_id)
+        self.assertEqual(session.input_ids[first_eow + 1], video_id)
+        self.assertGreaterEqual(session.input_ids.count(eow_id), 2)  # one slot per chunk
+        # the block closes with the eos pair after the last chunk's text
+        self.assertEqual(
+            session.input_ids[-2:],
+            [self.thinker.config.audio_end_token_id, self.thinker.config.vision_end_token_id],
+        )
+        self.assertEqual(session.past_key_values.get_seq_length(), len(session.input_ids))
+        self.assertEqual(session.rope_state.total_tokens, len(session.input_ids))

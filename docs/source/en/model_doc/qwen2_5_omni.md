@@ -316,6 +316,50 @@ text_ids, audio = model.generate(**inputs, spk="Chelsie")
 text_ids, audio = model.generate(**inputs, spk="Ethan")
 ```
 
+#### Time-chunked (streaming) inference
+
+The offline path above prefills the whole conversation at once. The thinker also supports time-chunked streaming:
+audio/video arrive in time chunks (`seconds_per_chunk`, default 2 seconds), each chunk is incrementally encoded and
+prefilled into the KV cache, and text can be generated at any point of the stream. Within one media block, video
+and audio tokens are interleaved per time chunk (`use_audio_in_video=True`), and `position_id_per_seconds` (default
+25) temporal position ids are allocated per second, so each chunk spans `seconds_per_chunk * position_id_per_seconds`
+temporal positions.
+
+`Qwen2_5OmniStreamingSession` drives the duplex protocol: per time chunk, the model reads the chunk's media tokens
+and then emits its text for that chunk, closed by a chunk-end token (a bare chunk-end token means the model stays
+silent for the chunk). Note this in-block text layout differs from the offline turn-based format the released
+checkpoints were trained on, so it requires fine-tuning on duplex-format data.
+
+```python
+from transformers import Qwen2_5OmniStreamingSession
+
+session = Qwen2_5OmniStreamingSession(model.thinker, processor, use_audio_in_video=True, fps=2.0)
+session.feed_text(prompt_prefix)  # e.g. an applied chat-template prefix
+for audio_chunk, frame_chunk in media_stream:  # 2 s of 16 kHz audio and frames at 2 fps per step
+    reply = session.step_window(audio=audio_chunk, video_frames=frame_chunk)
+    if reply:
+        print(reply)
+session.step_window(final=True)
+```
+
+Training sequences in the same duplex format are built offline with `processor.build_duplex_sequence`, which
+interleaves per-chunk assistant text (with `labels` supervising only the assistant slots) into a media layout that
+matches the streamed feeds token by token:
+
+```python
+features = processor.build_duplex_sequence(
+    audio=waveform,
+    videos=frames,
+    text_segments={0: "A dog appears.", 3: "It starts running."},
+    prefix_text=prompt_prefix,
+    return_tensors="pt",
+)
+```
+
+The streamed audio features are computed over the audio received so far, so the log-mel normalization uses the
+running maximum instead of the complete audio's global maximum — the one approximation of streaming mode relative
+to offline processing.
+
 #### Flash-Attention 2 to speed up generation
 
 First, make sure to install the latest version of Flash Attention 2:
@@ -367,6 +411,22 @@ model = Qwen2_5OmniForConditionalGeneration.from_pretrained(
 
 [[autodoc]] Qwen2_5OmniProcessor
     - __call__
+    - init_stream
+    - process_stream_chunk
+    - close_stream
+    - build_duplex_sequence
+
+## Qwen2_5OmniProcessorStreamState
+
+[[autodoc]] Qwen2_5OmniProcessorStreamState
+
+## Qwen2_5OmniRopeStreamState
+
+[[autodoc]] Qwen2_5OmniRopeStreamState
+
+## Qwen2_5OmniStreamingSession
+
+[[autodoc]] Qwen2_5OmniStreamingSession
 
 ## Qwen2_5OmniForConditionalGeneration
 

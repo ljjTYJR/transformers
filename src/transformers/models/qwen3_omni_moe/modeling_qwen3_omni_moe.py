@@ -147,6 +147,50 @@ class Qwen3OmniMoePreTrainedModel(PreTrainedModel):
             init.copy_(module.inv_freq, inv_freq)
 
 
+@dataclass
+class Qwen3OmniMoeRopeStreamState:
+    """
+    Running state of incremental TMRoPE computation for time-chunked (streaming) prefill.
+
+    Carries the position frontier and the sub-state of the currently open media block across successive calls to
+    `get_rope_index_streaming`, so that positions computed chunk-by-chunk concatenate to exactly what
+    `get_rope_index` returns for the full sequence. Batch size 1 only.
+
+    Attributes:
+        next_st_idx (`int`): Start position for the next segment (last emitted segment's max position + 1).
+        global_max (`int`): Maximum position emitted so far, used to derive the rope delta.
+        total_tokens (`int`): Number of tokens processed so far, used to derive the rope delta.
+        block_kind (`str` or `None`): Kind of the currently open media block: `"av"` (video with audio), `"audio"`,
+            `"video"`, or `None` when no block is open.
+        block_base (`int`): Position that media positions of the open block are anchored to.
+        video_grid_cursor (`int`): Number of temporal grids of the open block's video emitted so far.
+        audio_pos_cursor (`int`): Number of audio positions of the open block emitted so far.
+        block_grid_h (`int` or `None`): Height of the open block's video grid (in patches).
+        block_grid_w (`int` or `None`): Width of the open block's video grid (in patches).
+        block_second_per_grid (`float`): Seconds per temporal grid of the open block's video.
+        videos_consumed (`int`): Number of `video_grid_thw` rows consumed so far.
+        images_consumed (`int`): Number of `image_grid_thw` rows consumed so far.
+    """
+
+    next_st_idx: int = 0
+    global_max: int = -1
+    total_tokens: int = 0
+    block_kind: str | None = None
+    block_base: int = 0
+    video_grid_cursor: int = 0
+    audio_pos_cursor: int = 0
+    block_grid_h: int | None = None
+    block_grid_w: int | None = None
+    block_second_per_grid: float = 1.0
+    videos_consumed: int = 0
+    images_consumed: int = 0
+
+    @property
+    def rope_delta(self) -> int:
+        """Difference to add to `total_tokens` to obtain the next (text) position, see `mrope_position_deltas`."""
+        return self.global_max + 1 - self.total_tokens
+
+
 def _get_feat_extract_output_lengths(input_lengths, n_window=50):
     """
     Computes the output length of the convolutional layers and the output length of the audio encoder
@@ -462,6 +506,245 @@ class Qwen3OmniMoePreTrainedModelForConditionalGeneration(Qwen3OmniMoePreTrained
             mrope_position_deltas = max_position_ids + 1 - torch.sum(attention_mask, dim=-1, keepdim=True)
 
             return position_ids, mrope_position_deltas
+
+    def _rope_index_needs_streaming(self, input_tokens: list[int]) -> bool:
+        """
+        Returns `True` when a media block interleaves non-media tokens (time-chunked duplex layouts, where
+        assistant text is emitted inside an open audio/video block). Such layouts are routed to
+        `get_rope_index_streaming`; pure media blocks keep the original `get_rope_index` path.
+        """
+        image_token_id = self.config.image_token_id
+        video_token_id = self.config.video_token_id
+        audio_token_id = self.config.audio_token_id
+        vision_start_token_id = getattr(self.config, "vision_start_token_id", None)
+        vision_end_token_id = getattr(self.config, "vision_end_token_id", None)
+        audio_start_token_id = self.config.audio_start_token_id
+        audio_end_token_id = self.config.audio_end_token_id
+        if vision_start_token_id is None or vision_end_token_id is None:
+            return False
+
+        i, length = 0, len(input_tokens)
+        while i < length:
+            token = input_tokens[i]
+            next_token = input_tokens[i + 1] if i + 1 < length else None
+            if token == vision_start_token_id and next_token == audio_start_token_id:
+                allowed, end_token, i = {video_token_id, audio_token_id}, audio_end_token_id, i + 2
+            elif token == vision_start_token_id and next_token in (image_token_id, video_token_id):
+                allowed, end_token, i = {next_token}, vision_end_token_id, i + 2
+            elif token == audio_start_token_id:
+                allowed, end_token, i = {audio_token_id}, audio_end_token_id, i + 1
+            else:
+                i += 1
+                continue
+            has_inner_text = False
+            while i < length and input_tokens[i] != end_token:
+                if input_tokens[i] not in allowed:
+                    has_inner_text = True
+                i += 1
+            # only a properly closed block with non-media tokens inside is a duplex layout; unterminated
+            # blocks (e.g. corrupted test inputs) keep the original path, which does not rely on end tokens
+            if i < length and has_inner_text:
+                return True
+            i += 1
+        return False
+
+    def get_rope_index_streaming(
+        self,
+        input_ids: torch.LongTensor,
+        stream_state: Qwen3OmniMoeRopeStreamState | None = None,
+        image_grid_thw: torch.LongTensor | None = None,
+        video_grid_thw: torch.LongTensor | None = None,
+        second_per_grids: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, Qwen3OmniMoeRopeStreamState]:
+        """
+        Incremental (time-chunked) variant of `get_rope_index`, for batch size 1.
+
+        Computes the 3D rope index of one increment of a sequence, carrying the position frontier and the open media
+        block sub-state in `stream_state` so that positions computed chunk-by-chunk concatenate to exactly what
+        `get_rope_index` returns for the full sequence. Media segments are measured directly from the placeholder
+        runs in `input_ids`, so an increment may contain any prefix of a media block: text, a
+        `<vision_bos><audio_bos>` pair, per-chunk video/audio placeholder runs (optionally with interleaved text for
+        duplex layouts), and the closing `<audio_eos><vision_eos>` pair may all arrive in separate calls.
+
+        Args:
+            input_ids (`torch.LongTensor` of shape `(sequence_length,)` or `(1, sequence_length)`):
+                Token ids of this increment.
+            stream_state (`Qwen3OmniMoeRopeStreamState`, *optional*):
+                State returned by the previous call. A fresh state is created when not passed.
+            image_grid_thw (`torch.LongTensor` of shape `(num_new_images, 3)`, *optional*):
+                Grid of each image whose placeholder run starts in this increment, in order of appearance.
+            video_grid_thw (`torch.LongTensor` of shape `(num_new_videos, 3)`, *optional*):
+                Grid of each video whose first placeholder run starts in this increment, in order of appearance.
+                Only the height and width are read; the number of temporal grids is measured from the runs.
+            second_per_grids (`torch.Tensor` of shape `(num_new_videos,)`, *optional*):
+                Seconds per temporal grid of each video whose first placeholder run starts in this increment.
+
+        Returns:
+            position_ids (`torch.LongTensor` of shape `(3, 1, sequence_length)`)
+            stream_state (`Qwen3OmniMoeRopeStreamState`): Updated state. `stream_state.rope_delta` is the
+                `mrope_position_deltas` value of the sequence processed so far.
+        """
+        spatial_merge_size = self.spatial_merge_size
+        image_token_id = self.config.image_token_id
+        video_token_id = self.config.video_token_id
+        audio_token_id = self.config.audio_token_id
+        vision_start_token_id = self.config.vision_start_token_id
+        vision_end_token_id = self.config.vision_end_token_id
+        audio_start_token_id = self.config.audio_start_token_id
+        audio_end_token_id = self.config.audio_end_token_id
+        position_id_per_seconds = self.config.position_id_per_seconds
+
+        if input_ids.dim() == 2:
+            if input_ids.shape[0] != 1:
+                raise ValueError("`get_rope_index_streaming` only supports batch size 1.")
+            input_ids = input_ids[0]
+        state = stream_state if stream_state is not None else Qwen3OmniMoeRopeStreamState()
+        device = input_ids.device
+        input_tokens = input_ids.tolist()
+        length = len(input_tokens)
+        media_token_ids = {
+            audio_token_id,
+            image_token_id,
+            video_token_id,
+            vision_start_token_id,
+            audio_start_token_id,
+            audio_end_token_id,
+            vision_end_token_id,
+        }
+
+        segments = []
+        videos_seen, images_seen = 0, 0
+
+        def append(segment):
+            segments.append(segment)
+            segment_max = int(segment.max())
+            state.next_st_idx = segment_max + 1
+            state.global_max = max(state.global_max, segment_max)
+
+        def append_flat(num_tokens):
+            append(torch.arange(num_tokens).view(1, -1).expand(3, -1) + state.next_st_idx)
+
+        def run_length_of(token_id, start):
+            end = start
+            while end < length and input_tokens[end] == token_id:
+                end += 1
+            return end - start
+
+        i = 0
+        while i < length:
+            token = input_tokens[i]
+            next_token = input_tokens[i + 1] if i + 1 < length else None
+            if token == vision_start_token_id and next_token is None:
+                raise ValueError("An increment must not end between `<vision_bos>` and the following token.")
+            elif token == vision_start_token_id and next_token == audio_start_token_id:
+                # Open a video-with-audio block: both bos tokens share one position, media anchor right after
+                append(torch.full((3, 2), state.next_st_idx, dtype=torch.long))
+                state.block_kind = "av"
+                state.block_base = state.next_st_idx
+                state.video_grid_cursor, state.audio_pos_cursor = 0, 0
+                state.block_grid_h, state.block_grid_w = None, None
+                i += 2
+            elif token == vision_start_token_id and next_token == video_token_id:
+                # Open a video-only block; the bos itself positions like a text token
+                append_flat(1)
+                state.block_kind = "video"
+                state.block_base = state.next_st_idx
+                state.video_grid_cursor = 0
+                state.block_grid_h, state.block_grid_w = None, None
+                i += 1
+            elif token == audio_start_token_id:
+                # Open an audio-only block
+                append_flat(1)
+                state.block_kind = "audio"
+                state.block_base = state.next_st_idx
+                state.audio_pos_cursor = 0
+                i += 1
+            elif token == audio_end_token_id and state.block_kind == "av":
+                if next_token != vision_end_token_id:
+                    raise ValueError("`<audio_eos>` of a video-with-audio block must be followed by `<vision_eos>`.")
+                append(torch.full((3, 2), state.next_st_idx, dtype=torch.long))
+                state.block_kind = None
+                i += 2
+            elif token == audio_end_token_id and state.block_kind == "audio":
+                append_flat(1)
+                state.block_kind = None
+                i += 1
+            elif token == vision_end_token_id and state.block_kind == "video":
+                append_flat(1)
+                state.block_kind = None
+                i += 1
+            elif token == audio_token_id:
+                if state.block_kind not in ("av", "audio"):
+                    raise ValueError("Audio placeholder tokens found outside an open audio block.")
+                run_length = run_length_of(audio_token_id, i)
+                positions = torch.arange(state.audio_pos_cursor, state.audio_pos_cursor + run_length)
+                append((positions + state.block_base).view(1, -1).expand(3, -1))
+                state.audio_pos_cursor += run_length
+                i += run_length
+            elif token == video_token_id:
+                if state.block_kind not in ("av", "video"):
+                    raise ValueError("Video placeholder tokens found outside an open video block.")
+                if state.block_grid_h is None:
+                    if video_grid_thw is None or videos_seen >= len(video_grid_thw):
+                        raise ValueError(
+                            "`video_grid_thw` must provide a row for each video started in this increment."
+                        )
+                    state.block_grid_h = int(video_grid_thw[videos_seen][1])
+                    state.block_grid_w = int(video_grid_thw[videos_seen][2])
+                    state.block_second_per_grid = (
+                        float(second_per_grids[videos_seen]) if second_per_grids is not None else 1.0
+                    )
+                    videos_seen += 1
+                    state.videos_consumed += 1
+                run_length = run_length_of(video_token_id, i)
+                tokens_per_grid = (state.block_grid_h // spatial_merge_size) * (
+                    state.block_grid_w // spatial_merge_size
+                )
+                if run_length % tokens_per_grid:
+                    raise ValueError("Video placeholder runs must contain whole temporal grids.")
+                num_grids = run_length // tokens_per_grid
+                t_index = (
+                    torch.arange(state.video_grid_cursor, state.video_grid_cursor + num_grids)
+                    * state.block_second_per_grid
+                    * position_id_per_seconds
+                ).long()
+                append(
+                    self.get_llm_pos_ids_for_vision(
+                        state.block_base, 0, spatial_merge_size, t_index, [state.block_grid_h], [state.block_grid_w]
+                    )
+                )
+                state.video_grid_cursor += num_grids
+                i += run_length
+            elif token == image_token_id:
+                if image_grid_thw is None or images_seen >= len(image_grid_thw):
+                    raise ValueError("`image_grid_thw` must provide a row for each image in this increment.")
+                grid_t, grid_h, grid_w = (int(size) for size in image_grid_thw[images_seen])
+                images_seen += 1
+                state.images_consumed += 1
+                run_length = run_length_of(image_token_id, i)
+                if run_length != grid_t * grid_h * grid_w // (spatial_merge_size**2):
+                    raise ValueError("Image placeholder runs must be complete within one increment.")
+                t_index = (torch.arange(grid_t) * 1 * position_id_per_seconds).long()
+                append(
+                    self.get_llm_pos_ids_for_vision(
+                        state.next_st_idx, 0, spatial_merge_size, t_index, [grid_h], [grid_w]
+                    )
+                )
+                i += run_length
+            else:
+                # Text run; stray bos/eos tokens position like text, matching `get_rope_index`
+                run_length = 1
+                while i + run_length < length and input_tokens[i + run_length] not in media_token_ids:
+                    run_length += 1
+                append_flat(run_length)
+                i += run_length
+
+        state.total_tokens += length
+        if segments:
+            positions = torch.cat(segments, dim=1)
+        else:
+            positions = torch.zeros(3, 0, dtype=torch.long)
+        return positions.view(3, 1, -1).to(device), state
 
 
 def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
