@@ -14,6 +14,7 @@
 # limitations under the License.
 """Testing suite for the PyTorch Qwen2.5-Omni model."""
 
+import copy
 import tempfile
 import unittest
 from io import BytesIO
@@ -1290,6 +1291,80 @@ class Qwen2_5OmniStreamingSessionTest(unittest.TestCase):
         self.assertEqual(session.past_key_values.get_seq_length(), len(session.input_ids))
         self.assertEqual(session.rope_state.total_tokens, len(session.input_ids))
 
+    def test_streamed_prefill_matches_one_shot_forward_one_second_chunks(self):
+        """1 s chunks: stream-exact only with audio encoder blocks of 100 mel frames (`n_window=50`)."""
+        from transformers import Qwen2_5OmniStreamingSession
+
+        config = copy.deepcopy(self.thinker.config)
+        config.audio_config.n_window = 50
+        torch.manual_seed(0)
+        thinker = Qwen2_5OmniThinkerForConditionalGeneration(config).eval()
+
+        tokenizer = self.processor.tokenizer
+        eow_id = tokenizer.convert_tokens_to_ids("<|fim_pad|>")
+
+        duplex = self.processor.build_duplex_sequence(
+            audio=self.audio,
+            videos=self.frames,
+            text_segments={0: "hi", 2: "ok"},
+            prefix_text="sys",
+            seconds_per_chunk=1.0,
+            size=self.size,
+            return_tensors="pt",
+        )
+        with torch.no_grad():
+            reference = thinker(
+                input_ids=duplex["input_ids"],
+                attention_mask=duplex["attention_mask"],
+                input_features=duplex["input_features"].to(thinker.dtype),
+                feature_attention_mask=duplex["feature_attention_mask"],
+                pixel_values_videos=duplex["pixel_values_videos"].to(thinker.dtype),
+                video_grid_thw=duplex["video_grid_thw"],
+                video_second_per_grid=torch.as_tensor(duplex["video_second_per_grid"], dtype=torch.float),
+                use_audio_in_video=True,
+            )
+
+        session = Qwen2_5OmniStreamingSession(
+            thinker, self.processor, use_audio_in_video=True, fps=2.0, seconds_per_chunk=1.0, size=self.size
+        )
+        session.feed_text("sys")
+        # feed 1 s at a time so windows complete one per feed and the per-window text slots interleave
+        window_texts = {0: "hi", 2: "ok"}
+        window = 0
+        for second in range(4):
+            emitted = session.feed_media(
+                audio=self.audio[second * 16000 : (second + 1) * 16000],
+                video_frames=list(self.frames[second * 2 : (second + 1) * 2]),
+            )
+            if emitted:
+                session._prefill(
+                    tokenizer(window_texts.get(window, ""), add_special_tokens=False)["input_ids"] + [eow_id]
+                )
+                window += 1
+        self.assertGreater(session.feed_media(final=True), 0)
+        session._prefill(tokenizer(window_texts.get(window, ""), add_special_tokens=False)["input_ids"] + [eow_id])
+        window += 1
+        self.assertEqual(window, 4)  # 4 s of media = 4 windows of 1 s
+        closing = self.processor.close_stream(session.stream_state)
+        session._prefill(list(closing["input_ids"][0]))
+
+        self.assertEqual(session.input_ids, duplex["input_ids"][0].tolist())
+        torch.testing.assert_close(session._last_logits, reference.logits[:, -1, :], atol=1e-4, rtol=1e-4)
+        self.assertEqual(session.rope_delta, int(reference.rope_deltas[0, 0]))
+        self.assertEqual(session.past_key_values.get_seq_length(), len(session.input_ids))
+        self.assertEqual(session.rope_state.total_tokens, len(session.input_ids))
+
+    def test_one_second_chunks_require_matching_audio_blocks(self):
+        """Feeding audio with a chunk duration that does not match the encoder's attention blocks raises."""
+        from transformers import Qwen2_5OmniStreamingSession
+
+        session = Qwen2_5OmniStreamingSession(
+            self.thinker, self.processor, use_audio_in_video=False, seconds_per_chunk=1.0
+        )
+        with self.assertRaises(ValueError):
+            # the default encoder blocks span 200 mel frames (2 s); a 1 s chunk covers only 100
+            session.feed_media(audio=self.audio[:32000], final=True)
+
     def test_step_window_loop(self):
         from transformers import Qwen2_5OmniStreamingSession
 
@@ -1341,5 +1416,30 @@ class Qwen2_5OmniStreamingSessionTest(unittest.TestCase):
             session.input_ids[-2:],
             [self.thinker.config.audio_end_token_id, self.thinker.config.vision_end_token_id],
         )
+        self.assertEqual(session.past_key_values.get_seq_length(), len(session.input_ids))
+        self.assertEqual(session.rope_state.total_tokens, len(session.input_ids))
+
+    def test_step_window_forced_silence(self):
+        """`max_new_tokens=0` skips generation and closes every emitted chunk with a bare chunk-end token."""
+        from transformers import Qwen2_5OmniStreamingSession
+
+        session = Qwen2_5OmniStreamingSession(
+            self.thinker, self.processor, use_audio_in_video=True, fps=2.0, size=self.size
+        )
+        session.feed_text("sys")
+        buffering = session.step_window(audio=self.audio[:32000], video_frames=list(self.frames[:4]), max_new_tokens=0)
+        silenced = session.step_window(
+            audio=self.audio[32000:], video_frames=list(self.frames[4:]), final=True, max_new_tokens=0
+        )
+
+        self.assertIsNone(buffering)  # still buffering: no chunk emitted, nothing to close
+        self.assertEqual(silenced, "")
+        eow_id = self.processor.tokenizer.convert_tokens_to_ids("<|fim_pad|>")
+        self.assertEqual(session.input_ids.count(eow_id), session.stream_state.windows_emitted)
+        audio_id = self.thinker.config.audio_token_id
+        for position, token in enumerate(session.input_ids):
+            if token == eow_id:
+                self.assertEqual(session.input_ids[position - 1], audio_id)
+        self.assertTrue(session.stream_state.eos_emitted)
         self.assertEqual(session.past_key_values.get_seq_length(), len(session.input_ids))
         self.assertEqual(session.rope_state.total_tokens, len(session.input_ids))

@@ -2452,6 +2452,17 @@ class Qwen2_5OmniStreamingSession:
         media_kwargs = {}
         second_per_grids = None
         if "input_features" in chunk:
+            n_window = self.thinker.config.audio_config.n_window
+            # 4 mel frames per audio token; the audio encoder attends within blocks of n_window * 2 mel frames
+            if 2 * n_window != 4 * self.stream_state.tokens_per_chunk:
+                raise ValueError(
+                    f"The audio encoder attention block ({2 * n_window} mel frames, `audio_config.n_window="
+                    f"{n_window}`) does not match the time chunk ({4 * self.stream_state.tokens_per_chunk} mel "
+                    "frames), so encoding the chunks incrementally would not reproduce the offline forward. "
+                    "Choose `seconds_per_chunk` such that `audio_config.n_window == 2 * position_id_per_seconds "
+                    "* seconds_per_chunk` (with the default 25 position ids per second: `n_window == 50 * "
+                    "seconds_per_chunk`)."
+                )
             media_kwargs["input_features"] = chunk["input_features"].to(self.device, self.thinker.dtype)
             media_kwargs["feature_attention_mask"] = chunk["feature_attention_mask"].to(self.device)
         if "pixel_values_videos" in chunk:
@@ -2528,7 +2539,9 @@ class Qwen2_5OmniStreamingSession:
         being generated), every backlogged chunk except the newest is closed with a bare chunk-end token (forced
         silence), keeping the one-text-slot-per-chunk layout of the training format; text is generated only for
         the newest chunk. `max_new_tokens` bounds the window's speaking time (tokens are the time budget); when
-        the budget is exhausted before the chunk-end token, the window is force-closed with it. With `final=True`,
+        the budget is exhausted before the chunk-end token, the window is force-closed with it. `max_new_tokens=0`
+        skips generation and closes the chunk with a bare chunk-end token (forced silence, e.g. gated by an
+        external voice activity detector). With `final=True`,
         the remaining buffered media is flushed, the last chunk's assistant text is generated, and the media block
         is closed with its eos token(s). Returns the decoded assistant text (empty string when the assistant stays
         silent), or `None` while the processor is still buffering and no chunk was emitted.
@@ -2550,7 +2563,7 @@ class Qwen2_5OmniStreamingSession:
                 self._prefill([self.chunk_end_token_id])
             self._prefill_chunk(chunks[-1])
             generated = self.generate(max_new_tokens=max_new_tokens, **generate_kwargs)
-            if generated[-1] != self.chunk_end_token_id:
+            if not generated or generated[-1] != self.chunk_end_token_id:
                 self._prefill([self.chunk_end_token_id])
             text_ids = [token for token in generated if token != self.chunk_end_token_id]
             text = self.processor.tokenizer.decode(text_ids)

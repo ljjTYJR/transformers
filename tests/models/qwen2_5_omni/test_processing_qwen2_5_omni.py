@@ -404,7 +404,7 @@ class Qwen2_5OmniProcessorStreamingTest(unittest.TestCase):
     def _make_frames(self, seconds, rng, fps=2.0):
         return rng.integers(0, 255, (int(seconds * fps), 64, 48, 3), dtype=np.uint8)
 
-    def _offline(self, audio=None, videos=None, use_audio_in_video=False):
+    def _offline(self, audio=None, videos=None, use_audio_in_video=False, **kwargs):
         if videos is not None:
             text = self.specials["vision_bos_token"] + self.specials["video_token"] + self.specials["vision_eos_token"]
         else:
@@ -416,6 +416,7 @@ class Qwen2_5OmniProcessorStreamingTest(unittest.TestCase):
             use_audio_in_video=use_audio_in_video,
             size=self.size,
             do_sample_frames=False,
+            **kwargs,
         )
 
     @staticmethod
@@ -445,6 +446,37 @@ class Qwen2_5OmniProcessorStreamingTest(unittest.TestCase):
             )
         chunks.append(self.processor.close_stream(state))
 
+        stream_ids = [token for chunk in chunks for token in chunk["input_ids"][0]]
+        self.assertEqual(stream_ids, list(offline["input_ids"][0]))
+        self.assertTrue(np.array_equal(self._cat(chunks, "input_features", -1), self._real_mel(offline)))
+        self.assertTrue(
+            np.array_equal(self._cat(chunks, "pixel_values_videos", 0), np.asarray(offline["pixel_values_videos"]))
+        )
+        stream_grids = self._cat(chunks, "video_grid_thw", 0)
+        offline_grid = np.asarray(offline["video_grid_thw"])
+        self.assertEqual(int(stream_grids[:, 0].sum()), int(offline_grid[0, 0]))
+        self.assertTrue((stream_grids[:, 1:] == offline_grid[0, 1:]).all())
+
+    def test_stream_av_matches_offline_one_second_chunks(self):
+        rng = np.random.default_rng(4)
+        audio = self._make_audio(3.4, rng)  # trailing partial chunk
+        frames = self._make_frames(3.0, rng)
+        offline = self._offline(audio=audio, videos=frames, use_audio_in_video=True, seconds_per_chunk=1.0)
+
+        state = self.processor.init_stream(use_audio_in_video=True, fps=2.0, seconds_per_chunk=1.0, size=self.size)
+        chunks, frames_list, audio_pos, frame_pos, step = [], list(frames), 0, 0, 8000
+        while audio_pos < len(audio) or frame_pos < len(frames_list):
+            piece_audio = audio[audio_pos : audio_pos + step] if audio_pos < len(audio) else None
+            piece_frames = frames_list[frame_pos : frame_pos + 1] if frame_pos < len(frames_list) else None
+            audio_pos, frame_pos = audio_pos + step, frame_pos + 1
+            final = audio_pos >= len(audio) and frame_pos >= len(frames_list)
+            chunks.append(
+                self.processor.process_stream_chunk(state, audio=piece_audio, videos=piece_frames, final=final)
+            )
+        chunks.append(self.processor.close_stream(state))
+
+        self.assertEqual(state.tokens_per_chunk, 25)  # 1 s windows: 25 audio tokens / 100 mel frames per window
+        self.assertGreaterEqual(state.windows_emitted, 4)
         stream_ids = [token for chunk in chunks for token in chunk["input_ids"][0]]
         self.assertEqual(stream_ids, list(offline["input_ids"][0]))
         self.assertTrue(np.array_equal(self._cat(chunks, "input_features", -1), self._real_mel(offline)))

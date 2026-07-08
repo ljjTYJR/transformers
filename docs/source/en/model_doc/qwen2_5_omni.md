@@ -360,6 +360,13 @@ The streamed audio features are computed over the audio received so far, so the 
 running maximum instead of the complete audio's global maximum — the one approximation of streaming mode relative
 to offline processing.
 
+The chunk duration is configurable: pass `seconds_per_chunk` to the session (or to `init_stream` /
+`build_duplex_sequence`). When audio is streamed, the audio encoder's attention blocks (`audio_config.n_window * 2`
+mel frames, i.e. 2 seconds for the released `n_window=100`) must cover exactly one chunk, so that encoding the
+chunks incrementally reproduces the offline forward; the session raises an error otherwise. For 1-second chunks,
+set `audio_config.n_window = 50` — this halves the encoder's attention window relative to the released
+checkpoints, which the duplex fine-tuning has to absorb along with the format change.
+
 #### Flash-Attention 2 to speed up generation
 
 First, make sure to install the latest version of Flash Attention 2:
